@@ -15,11 +15,14 @@ from loguru import logger
 
 from nanobot.agent.autocompact import AutoCompact
 from nanobot.agent.context import ContextBuilder
+from nanobot.agent.execution_policy import TaskExecutionPolicy
 from nanobot.agent.hook import AgentHook, AgentHookContext, CompositeHook
 from nanobot.agent.memory import Consolidator, Dream
+from nanobot.agent.planner import TaskPlanner
 from nanobot.agent.runner import _MAX_INJECTIONS_PER_TURN, AgentRunner, AgentRunSpec
 from nanobot.agent.skills import BUILTIN_SKILLS_DIR
 from nanobot.agent.subagent import SubagentManager
+from nanobot.agent.task_state import TaskRunState
 from nanobot.agent.tools.ask import (
     AskUserTool,
     ask_user_options_from_messages,
@@ -56,6 +59,7 @@ from nanobot.utils.progress_events import (
 )
 from nanobot.utils.runtime import EMPTY_FINAL_RESPONSE_MESSAGE
 from nanobot.utils.webui_titles import mark_webui_session, maybe_generate_webui_title_after_turn
+from nanobot.agent.verifier import StepVerificationInput, TaskVerifier
 
 if TYPE_CHECKING:
     from nanobot.config.schema import ChannelsConfig, ExecToolConfig, ToolsConfig, WebToolsConfig
@@ -187,6 +191,7 @@ class AgentLoop:
 
     _RUNTIME_CHECKPOINT_KEY = "runtime_checkpoint"
     _PENDING_USER_TURN_KEY = "pending_user_turn"
+    _TASK_RUN_STATE_KEY = "task_run_state"
 
     def __init__(
         self,
@@ -263,6 +268,12 @@ class AgentLoop:
         # shared by this loop, so tools resolve the active state via contextvars.
         self._file_state_store = FileStateStore()
         self.runner = AgentRunner(provider)
+        self.planner = TaskPlanner(
+            provider=provider,
+            model=self.model,
+            get_available_tools=lambda: list(self.tools.tool_names),
+        )
+        self.verifier = TaskVerifier(provider=provider, model=self.model)
         self.subagents = SubagentManager(
             provider=provider,
             workspace=workspace,
@@ -339,6 +350,8 @@ class AgentLoop:
         self.model = model
         self.context_window_tokens = context_window_tokens
         self.runner.provider = provider
+        self.planner.set_provider(provider, model)
+        self.verifier.set_provider(provider, model)
         self.subagents.set_provider(provider, model)
         self.consolidator.set_provider(provider, model, context_window_tokens)
         self.dream.set_provider(provider, model)
@@ -672,6 +685,241 @@ class AgentLoop:
         elif result.stop_reason == "error":
             logger.error("LLM returned error: {}", (result.final_content or "")[:200])
         return result.final_content, result.tools_used, result.messages, result.stop_reason, result.had_injections
+
+    @staticmethod
+    def _task_system_block(state: TaskRunState) -> str:
+        """Build a compact task-mode instruction block for the current step."""
+        current = state.current_step()
+        completed = [
+            f"{step.step_id}: {step.title}"
+            for step in state.plan.steps
+            if step.status in {"completed", "skipped"}
+        ]
+        lines = [
+            "[Task Mode]",
+            f"Task ID: {state.plan.task_id}",
+            f"Goal: {state.plan.goal}",
+        ]
+        if state.plan.summary:
+            lines.append(f"Plan Summary: {state.plan.summary}")
+        if completed:
+            lines.append("Completed Steps: " + "; ".join(completed))
+        if current is not None:
+            lines.extend(
+                [
+                    f"Current Step ID: {current.step_id}",
+                    f"Current Step: {current.title}",
+                    f"Step Instructions: {current.instructions}",
+                ]
+            )
+            if current.success_criteria:
+                lines.append("Success Criteria: " + "; ".join(current.success_criteria))
+            if current.allowed_tools:
+                lines.append("Allowed Tools: " + ", ".join(current.allowed_tools))
+        lines.append(
+            "You are executing one task step at a time. Focus on the current step only. "
+            "Do not claim the whole task is finished unless the current step explicitly completes the task."
+        )
+        return "\n".join(lines)
+
+    def _apply_task_mode_to_messages(
+        self,
+        messages: list[dict[str, Any]],
+        state: TaskRunState,
+    ) -> list[dict[str, Any]]:
+        """Inject a task-mode system block into an existing message list."""
+        if not messages:
+            return messages
+        task_block = self._task_system_block(state)
+        updated = [dict(message) for message in messages]
+        first = dict(updated[0])
+        content = first.get("content", "")
+        # task block 放在第一个message后面，一般是system prompt
+        if isinstance(content, str):
+            first["content"] = f"{content}\n\n---\n\n{task_block}"
+        else:
+            first["content"] = task_block
+        updated[0] = first
+        return updated
+
+    async def _run_task_plan(
+        self,
+        state: TaskRunState,
+        initial_messages: list[dict[str, Any]],
+        *,
+        session: Session,
+        channel: str,
+        chat_id: str,
+        message_id: str | None = None,
+        metadata: dict[str, Any] | None = None,
+        session_key: str | None = None,
+        pending_queue: asyncio.Queue | None = None,
+        on_progress: Callable[..., Awaitable[None]] | None = None,
+        on_stream: Callable[[str], Awaitable[None]] | None = None,
+        on_stream_end: Callable[..., Awaitable[None]] | None = None,
+        on_retry_wait: Callable[[str], Awaitable[None]] | None = None,
+    ) -> tuple[str | None, list[str], list[dict], str, bool]:
+        """Execute one task step using the existing runner loop."""
+        current = state.current_step() or state.next_incomplete_step()
+        if current is None:
+            state.status = "completed"
+            state.set_current_step(None)
+            self._save_task_run_state(session, state)
+            return (
+                "Task already completed.",
+                [],
+                list(initial_messages),
+                "completed",
+                False,
+            )
+
+        if state.current_step_id != current.step_id:
+            state.set_current_step(current.step_id)
+        state.status = "running"
+        current.status = "running"
+        current.attempts += 1
+        self._save_task_run_state(session, state)
+
+        step_tools, policy = TaskExecutionPolicy.for_step(current, self.tools)
+        step_messages = self._apply_task_mode_to_messages(initial_messages, state)
+        loop_hook = _LoopHook(
+            self,
+            on_progress=on_progress,
+            on_stream=on_stream,
+            on_stream_end=on_stream_end,
+            channel=channel,
+            chat_id=chat_id,
+            message_id=message_id,
+            metadata=metadata,
+            session_key=session_key,
+        )
+        hook: AgentHook = (
+            CompositeHook([loop_hook] + self._extra_hooks) if self._extra_hooks else loop_hook
+        )
+
+        async def _checkpoint(payload: dict[str, Any]) -> None:
+            if session is None:
+                return
+            self._set_runtime_checkpoint(session, payload)
+
+        async def _drain_pending(*, limit: int = _MAX_INJECTIONS_PER_TURN) -> list[dict[str, Any]]:
+            if pending_queue is None:
+                return []
+
+            def _to_user_message(pending_msg: InboundMessage) -> dict[str, Any]:
+                content = pending_msg.content
+                media = pending_msg.media if pending_msg.media else None
+                if media:
+                    content, media = extract_documents(content, media)
+                    media = media or None
+                user_content = self.context._build_user_content(content, media)
+                runtime_ctx = self.context._build_runtime_context(
+                    pending_msg.channel,
+                    self._runtime_chat_id(pending_msg),
+                    self.context.timezone,
+                )
+                if isinstance(user_content, str):
+                    merged: str | list[dict[str, Any]] = f"{runtime_ctx}\n\n{user_content}"
+                else:
+                    merged = [{"type": "text", "text": runtime_ctx}] + user_content
+                return {"role": "user", "content": merged}
+
+            items: list[dict[str, Any]] = []
+            while len(items) < limit:
+                try:
+                    items.append(_to_user_message(pending_queue.get_nowait()))
+                except asyncio.QueueEmpty:
+                    break
+
+            if (not items
+                    and session is not None
+                    and self.subagents.get_running_count_by_session(session.key) > 0):
+                try:
+                    msg = await asyncio.wait_for(pending_queue.get(), timeout=300)
+                except asyncio.TimeoutError:
+                    logger.warning(
+                        "Timeout waiting for sub-agent completion in session {}",
+                        session.key,
+                    )
+                    return items
+                items.append(_to_user_message(msg))
+                while len(items) < limit:
+                    try:
+                        items.append(_to_user_message(pending_queue.get_nowait()))
+                    except asyncio.QueueEmpty:
+                        break
+            return items
+
+        active_session_key = session.key if session else session_key
+        file_state_token = bind_file_states(self._file_state_store.for_session(active_session_key))
+        try:
+            result = await self.runner.run(AgentRunSpec(
+                initial_messages=step_messages,
+                tools=step_tools,
+                model=self.model,
+                max_iterations=self.max_iterations,
+                max_tool_result_chars=self.max_tool_result_chars,
+                hook=hook,
+                error_message="Sorry, I encountered an error calling the AI model.",
+                concurrent_tools=True,
+                workspace=self.workspace,
+                session_key=session.key if session else None,
+                context_window_tokens=self.context_window_tokens,
+                context_block_limit=self.context_block_limit,
+                provider_retry_mode=self.provider_retry_mode,
+                progress_callback=on_progress,
+                stream_progress_deltas=on_stream is not None,
+                retry_wait_callback=on_retry_wait,
+                checkpoint_callback=_checkpoint,
+                injection_callback=_drain_pending,
+            ))
+        finally:
+            reset_file_states(file_state_token)
+
+        self._last_usage = result.usage
+        final_content = result.final_content
+        tools_used = result.tools_used
+        all_msgs = result.messages
+        stop_reason = result.stop_reason
+        had_injections = result.had_injections
+        
+        # 在一次调用结束后，对当前step检查verify
+        verification = await self.verifier.verify(
+            StepVerificationInput(
+                step=current,
+                stop_reason=stop_reason,
+                final_content=final_content,
+                tools_used=tools_used,
+                tool_messages=[m for m in all_msgs if m.get("role") == "tool"],
+            )
+        )
+        current.verification = verification
+        if policy.fallback_used:
+            current.artifacts.append(
+                "execution_policy=fallback_tools_used:" + ",".join(policy.effective_allowed_tools)
+            )
+
+        if verification.status == "passed":
+            current.status = "completed"
+            current.last_error = None
+            next_step = state.next_incomplete_step()
+            if next_step is None:
+                state.status = "completed"
+                state.set_current_step(None)
+            else:
+                state.status = "running"
+                state.set_current_step(next_step.step_id)
+        elif verification.status == "pending":
+            current.status = "blocked"
+            current.last_error = None
+            state.status = "blocked"
+        else:
+            current.status = "failed"
+            current.last_error = verification.summary or final_content or stop_reason
+            state.status = "failed"
+
+        self._save_task_run_state(session, state)
+        return final_content, tools_used, all_msgs, stop_reason, had_injections
 
     async def run(self) -> None:
         """Run the agent loop, dispatching messages as tasks to stay responsive to /stop."""
@@ -1056,6 +1304,18 @@ class AgentLoop:
             "include_timestamps": True,
         }
         history = session.get_history(**_hist_kwargs)
+        task_state = await self._ensure_task_run_state(
+            session=session,
+            history=history,
+            current_message=msg.content,
+        )
+        if task_state is not None:
+            logger.debug(
+                "Task mode prepared for session {}: task_id={}, step={}",
+                key,
+                task_state.plan.task_id,
+                task_state.current_step_id,
+            )
 
         pending_ask_id = pending_ask_user_id(history)
         if pending_ask_id:
@@ -1123,8 +1383,7 @@ class AgentLoop:
             self.sessions.save(session)
             user_persisted_early = True
 
-        final_content, _, all_msgs, stop_reason, had_injections = await self._run_agent_loop(
-            initial_messages,
+        runner_kwargs = dict(
             on_progress=on_progress or _bus_progress,
             on_stream=on_stream,
             on_stream_end=on_stream_end,
@@ -1137,6 +1396,17 @@ class AgentLoop:
             session_key=key,
             pending_queue=pending_queue,
         )
+        if task_state is not None:
+            final_content, _, all_msgs, stop_reason, had_injections = await self._run_task_plan(
+                task_state,
+                initial_messages,
+                **runner_kwargs,
+            )
+        else:
+            final_content, _, all_msgs, stop_reason, had_injections = await self._run_agent_loop(
+                initial_messages,
+                **runner_kwargs,
+            )
 
         if final_content is None or not final_content.strip():
             final_content = EMPTY_FINAL_RESPONSE_MESSAGE
@@ -1292,6 +1562,69 @@ class AgentLoop:
         """Persist the latest in-flight turn state into session metadata."""
         session.metadata[self._RUNTIME_CHECKPOINT_KEY] = payload
         self.sessions.save(session)
+
+    @classmethod
+    def _load_task_run_state(cls, session: Session) -> TaskRunState | None:
+        """Load structured task state from session metadata."""
+        payload = session.metadata.get(cls._TASK_RUN_STATE_KEY)
+        if not isinstance(payload, dict):
+            return None
+        try:
+            return TaskRunState.from_dict(payload)
+        except ValueError:
+            logger.warning(
+                "Dropping invalid task state for session {}",
+                session.key,
+            )
+            session.metadata.pop(cls._TASK_RUN_STATE_KEY, None)
+            return None
+
+    def _save_task_run_state(self, session: Session, state: TaskRunState) -> None:
+        """Persist structured task state into session metadata."""
+        state.touch()
+        session.metadata[self._TASK_RUN_STATE_KEY] = state.to_dict()
+        self.sessions.save(session)
+
+    @classmethod
+    def _clear_task_run_state(cls, session: Session) -> None:
+        """Remove persisted structured task state from session metadata."""
+        session.metadata.pop(cls._TASK_RUN_STATE_KEY, None)
+
+    async def _ensure_task_run_state(
+        self,
+        *,
+        session: Session,
+        history: list[dict[str, Any]],
+        current_message: str,
+    ) -> TaskRunState | None:
+        """Create or recover task state for requests that merit task mode."""
+        existing = self._load_task_run_state(session)
+        decision = self.planner.decide(
+            current_message,
+            existing_state=existing,
+        )
+        if not decision.should_plan:
+            return None
+
+        current_text = current_message.strip()
+        if existing is not None:
+            if current_text and existing.last_user_message != current_text:
+                existing.last_user_message = current_text
+                self._save_task_run_state(session, existing)
+            return existing
+
+        state = await self.planner.create_plan(
+            current_message=current_message,
+            history=history,
+        )
+        self._save_task_run_state(session, state)
+        logger.info(
+            "Created task plan {} for session {} via {}",
+            state.plan.task_id,
+            session.key,
+            decision.reason,
+        )
+        return state
 
     def _mark_pending_user_turn(self, session: Session) -> None:
         session.metadata[self._PENDING_USER_TURN_KEY] = True
